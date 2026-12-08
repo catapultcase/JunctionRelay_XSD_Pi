@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Security checks for the Pi installer and updater (2026-12-07 security audit:
-# F12.15, F14.4, F14.9). Plain bash, no dependencies, TAP output.
+# F12.15, F14.4, F14.14). Plain bash, no dependencies, TAP output.
 #
-# Known-open findings are reported as TAP "# TODO": they run and report, but do
-# not fail the run. When a fix lands the check passes; drop its TODO then.
-#
-# The updater checks run update.sh for real against a throwaway folder: curl,
-# systemctl, chown and id are replaced by stubs on PATH, and the install folder
-# constant is pointed at a temp folder. No network, no root, nothing installed.
+# The updater and installer checks run the scripts for real against a throwaway
+# folder: curl, systemctl, chown and id (and getent for the installer) are replaced
+# by stubs on PATH, and the install folders are pointed at temp folders. No network,
+# no root, nothing installed. A per-run ephemeral P-256 keypair replaces the embedded
+# public key (and the new updater copies are served by the curl stub), so the
+# signature check runs for real.
 #
 # Run: bash tests/security.sh
 
@@ -27,27 +27,91 @@ check() {
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# --- updater harness ------------------------------------------------------------
-# run_updater <script file> <scenario> <uid>
-#   scenario: nosums (release has no SHA256SUMS) | badsum (SHA256SUMS does not match)
-# Leaves $T/systemctl.log, $T/opt/junctionrelay.AppImage and $T/rc for inspection.
-run_updater() {
-    local script="$1" scenario="$2" uid="$3"
-    T="$WORK/run-$RANDOM$RANDOM"
-    mkdir -p "$T/bin" "$T/opt"
-    echo "ORIGINAL" > "$T/opt/junctionrelay.AppImage"
-    : > "$T/systemctl.log"
-    sed "s#^INSTALL_DIR=\"/opt/junctionrelay-xsd\"#INSTALL_DIR=\"$T/opt\"#" "$script" > "$T/update.sh"
+# --- ephemeral test keys and served payloads --------------------------------------
+# The scripts refuse an unsigned release; these stubs swap in an ephemeral P-256 pair
+# (its public half is substituted into a copy of the script; its private half signs
+# the served SHA256SUMS). A second pair covers the wrong-key signature.
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/test-key.pem" 2>/dev/null
+TEST_PUB_B64=$(openssl pkey -in "$WORK/test-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/other-key.pem" 2>/dev/null
 
-    cat > "$T/bin/id" <<EOF
-#!/bin/bash
-if [ "\$1" = "-u" ] && [ \$# -eq 1 ]; then echo $uid; else exec /usr/bin/id "\$@"; fi
-EOF
+printf 'TAMPERED\n' > "$WORK/served-appimage"
+# A realistic released updater: large enough that a truncating self-copy (writing onto the
+# running file) leaves the still-running bash reading past the new end and corrupting it.
+{
+    printf '#!/bin/bash\n# released update.sh from the release\n'
+    i=0
+    while [ "$i" -lt 200 ]; do
+        printf '# padding line %03d so the running updater is not shorter than its read offset\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'echo "released updater reached the end"\n'
+} > "$WORK/served-update.sh"
+APPIMAGE_HASH=$(sha256sum "$WORK/served-appimage" | cut -d' ' -f1)
+UPDATE_HASH=$(sha256sum "$WORK/served-update.sh" | cut -d' ' -f1)
+
+release_json() {
+    local scenario="$1"
+    local base="https://github.com/example/releases/download/v9.9.9"
+    local assets=()
+    assets+=("{ \"browser_download_url\": \"$base/junctionrelay-arm64.AppImage\" }")
+    case "$scenario" in
+        nosums)
+            ;;
+        nosig)
+            assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS\" }")
+            assets+=("{ \"browser_download_url\": \"$base/update.sh\" }")
+            ;;
+        badsum|badsig|good)
+            assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS\" }")
+            assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS.sig\" }")
+            assets+=("{ \"browser_download_url\": \"$base/update.sh\" }")
+            ;;
+    esac
+    local joined="" a
+    for a in "${assets[@]}"; do
+        if [ -z "$joined" ]; then joined="$a"; else joined="$joined,"$'\n'"    $a"; fi
+    done
+    printf '{\n  "tag_name": "v9.9.9",\n  "assets": [\n    %s\n  ]\n}\n' "$joined"
+}
+
+write_served_sums() {
+    local scenario="$1"
+    case "$scenario" in
+        nosums) return 1 ;;
+        badsum)
+            printf '%064d  %s\n' 0 "junctionrelay-arm64.AppImage"
+            printf '%s  %s\n' "$UPDATE_HASH" "update.sh"
+            ;;
+        *)
+            printf '%s  %s\n' "$APPIMAGE_HASH" "junctionrelay-arm64.AppImage"
+            printf '%s  %s\n' "$UPDATE_HASH" "update.sh"
+            ;;
+    esac
+}
+
+# --- shared stub scaffolding -------------------------------------------------------
+# write_stubs <T> <scenario> <uid>
+# Creates $T/bin/{id,systemctl,chown,curl} and $T/systemctl.log, $T/chown.log.
+# The curl stub serves the release metadata and the served payloads, so the scripts'
+# real curl call shapes (and the INSTALL_DIR/RELEASE_PUBLIC_KEY_B64 substitutions)
+# run unmodified.
+write_stubs() {
+    local T="$1" scenario="$2" uid="$3"
+    mkdir -p "$T/bin"
+    : > "$T/systemctl.log"
+    : > "$T/chown.log"
+
+    printf '#!/bin/bash\nif [ "$1" != "-u" ]; then exec /usr/bin/id "$@"; fi\nif [ $# -eq 1 ]; then echo %d; else echo 1000; fi\n' "$uid" > "$T/bin/id"
     cat > "$T/bin/systemctl" <<EOF
 #!/bin/bash
+if [ "\$1" = "is-active" ]; then exit 1; fi
 echo "\$*" >> "$T/systemctl.log"
 EOF
-    printf '#!/bin/bash\nexit 0\n' > "$T/bin/chown"
+    cat > "$T/bin/chown" <<EOF
+#!/bin/bash
+echo "chown \$*" >> "$T/chown.log"
+EOF
     cat > "$T/bin/curl" <<EOF
 #!/bin/bash
 out=""; url=""
@@ -58,22 +122,58 @@ while [ \$# -gt 0 ]; do
         *) shift ;;
     esac
 done
-asset="https://github.com/example/releases/download/v9.9.9/junctionrelay-arm64.AppImage"
-sums="https://github.com/example/releases/download/v9.9.9/SHA256SUMS"
 case "\$url" in
-    *api.github.com*)
-        if [ "$scenario" = "nosums" ]; then
-            printf '{\n  "tag_name": "v9.9.9",\n  "assets": [\n    { "browser_download_url": "%s" }\n  ]\n}\n' "\$asset"
-        else
-            printf '{\n  "tag_name": "v9.9.9",\n  "assets": [\n    { "browser_download_url": "%s" },\n    { "browser_download_url": "%s" }\n  ]\n}\n' "\$asset" "\$sums"
-        fi ;;
-    *.AppImage) echo "TAMPERED" > "\$out" ;;
-    *SHA256SUMS) printf '%064d  junctionrelay-arm64.AppImage\n' 0 > "\$out" ;;
+    *api.github.com*) cat "$T/served-release.json" ;;
+    *SHA256SUMS.sig*) cat "$T/served-sig" > "\$out" ;;
+    *SHA256SUMS*) cat "$T/served-sums" > "\$out" ;;
+    *update.sh*) cat "$WORK/served-update.sh" > "\$out" ;;
+    *.AppImage) cat "$WORK/served-appimage" > "\$out" ;;
     *) exit 22 ;;
 esac
 EOF
     chmod +x "$T/bin/"*
-    ( cd "$T" && PATH="$T/bin:$PATH" SUDO_USER=root bash "$T/update.sh" > "$T/out" 2>&1 ); echo $? > "$T/rc"
+    release_json "$scenario" > "$T/served-release.json"
+
+    if [ "$scenario" != "nosums" ]; then
+        write_served_sums "$scenario" > "$T/served-sums"
+    fi
+    case "$scenario" in
+        badsum|badsig|good)
+            if [ "$scenario" = "badsig" ]; then
+                openssl dgst -sha256 -sign "$WORK/other-key.pem" -out "$T/served-sig.der" "$T/served-sums"
+            else
+                openssl dgst -sha256 -sign "$WORK/test-key.pem" -out "$T/served-sig.der" "$T/served-sums"
+            fi
+            base64 -w0 "$T/served-sig.der" > "$T/served-sig"
+            ;;
+    esac
+}
+
+sed_script() {
+    local script="$1" T="$2"
+    sed -e "s#^INSTALL_DIR=.*#INSTALL_DIR=\"$T/opt\"#" \
+        -e "s#^SYSTEMD_UNIT_DIR=.*#SYSTEMD_UNIT_DIR=\"$T/systemd\"#" \
+        -e "s#^RELEASE_PUBLIC_KEY_B64=.*#RELEASE_PUBLIC_KEY_B64=\"$TEST_PUB_B64\"#" \
+        "$script"
+}
+
+# --- updater harness -----------------------------------------------------------------
+# run_updater <script file> <scenario> <uid>
+# The script runs from $INSTALL_DIR/update.sh (its real location), so a self-replace that
+# writes onto the running file is exercised for real. Leaves $T/systemctl.log,
+# $T/chown.log, $T/opt/junctionrelay.AppImage and $T/rc.
+run_updater() {
+    local script="$1" scenario="$2" uid="$3"
+    T="$WORK/run-$RANDOM$RANDOM"
+    mkdir -p "$T/opt"
+    echo "ORIGINAL" > "$T/opt/junctionrelay.AppImage"
+
+    write_stubs "$T" "$scenario" "$uid"
+
+    sed_script "$script" "$T" > "$T/opt/update.sh"
+    chmod 0755 "$T/opt/update.sh"
+    ( cd "$T" && PATH="$T/bin:$PATH" SUDO_USER=root bash "$T/opt/update.sh" > "$T/out" 2>&1 )
+    echo $? > "$T/rc"
 }
 
 untouched() { ! grep -q 'stop' "$T/systemctl.log" && [ "$(cat "$T/opt/junctionrelay.AppImage")" = "ORIGINAL" ]; }
@@ -83,11 +183,64 @@ updater_refuses() {
     untouched && [ "$(cat "$T/rc")" != "0" ]
 }
 
-# The updater the installer writes into the install folder (a heredoc today).
+updater_replaces_itself() {
+    run_updater update.sh good 0
+    [ "$(cat "$T/rc")" = "0" ] &&
+    [ "$(cat "$T/opt/junctionrelay.AppImage")" = "TAMPERED" ] &&
+    [ "$(stat -c %a "$T/opt/junctionrelay.AppImage")" = "755" ] &&
+    cmp -s "$T/opt/update.sh" "$WORK/served-update.sh" &&
+    [ "$(stat -c %a "$T/opt/update.sh")" = "755" ] &&
+    grep -q 'stop' "$T/systemctl.log" &&
+    [ -z "$(cat "$T/chown.log")" ]
+}
+
+# --- installer harness ----------------------------------------------------------------
+# run_installer <scenario> — the installer writes into $T/opt and $T/systemd.
+run_installer() {
+    local scenario="$1"
+    T="$WORK/inst-$RANDOM$RANDOM"
+    mkdir -p "$T/bin" "$T/systemd"
+
+    cat > "$T/bin/getent" <<'GETENT'
+#!/bin/bash
+if [ "$1" = "passwd" ]; then
+    printf 'kiosk:x:1000:1000::/home/kiosk:/bin/bash\n'
+    exit 0
+fi
+exec /usr/bin/getent "$@"
+GETENT
+    chmod +x "$T/bin/getent"
+
+    write_stubs "$T" "$scenario" 0
+    sed_script install.sh "$T" > "$T/install.sh"
+    ( cd "$T" && PATH="$T/bin:$PATH" SUDO_USER=kiosk bash "$T/install.sh" > "$T/out" 2>&1 )
+    echo $? > "$T/rc"
+}
+
+installer_makes_root_owned() {
+    run_installer good
+    [ "$(cat "$T/rc")" = "0" ] &&
+    [ "$(stat -c %a "$T/opt/junctionrelay.AppImage")" = "755" ] &&
+    [ "$(stat -c %a "$T/opt/start-with-browser.sh")" = "755" ] &&
+    [ "$(stat -c %a "$T/opt/update.sh")" = "755" ] &&
+    [ "$(cat "$T/opt/junctionrelay.AppImage")" = "TAMPERED" ] &&
+    [ -z "$(cat "$T/chown.log")" ] &&
+    grep -q 'User=kiosk' "$T/systemd/junctionrelay.service"
+}
+
+installer_refuses_unsigned() {
+    run_installer nosig
+    [ "$(cat "$T/rc")" != "0" ] &&
+    [ ! -e "$T/opt/junctionrelay.AppImage" ] &&
+    [ ! -e "$T/systemd/junctionrelay.service" ] &&
+    [ ! -e "$T/opt/update.sh" ]
+}
+
+# The updater the installer writes into the install folder (the updater install.sh writes into the install folder).
 EMBEDDED="$WORK/embedded-update.sh"
 awk "/<<'EOFUPDATE'/{f=1; next} /^EOFUPDATE\$/{f=0} f" install.sh > "$EMBEDDED"
 
-# --- Controls -------------------------------------------------------------------
+# --- Controls ------------------------------------------------------------------------
 
 refuses_non_root() {
     run_updater "$1" badsum 1000
@@ -103,45 +256,103 @@ check "control: install.sh and update.sh read release metadata from the fixed re
 check "control: no script fetches or runs anything over plain http (except the local health check)" "" \
     bash -c '! grep -nE "http://" install.sh update.sh start-with-browser.sh | grep -v "http://localhost:8086"'
 
-# --- Known-open: download integrity (F14.4, F12.15 part 2) -----------------------
+# --- F14.4: download integrity -------------------------------------------------------
 
 check "F14.4: update.sh installs nothing when the release has no SHA256SUMS" \
-    "KNOWN-OPEN F14.4: the published update.sh installs the downloaded AppImage with no checksum" \
+    "" \
     updater_refuses update.sh nosums
 
 check "F14.4: update.sh installs nothing when the AppImage does not match SHA256SUMS" \
-    "KNOWN-OPEN F14.4: the published update.sh installs the downloaded AppImage with no checksum" \
+    "" \
     updater_refuses update.sh badsum
 
 if [ -s "$EMBEDDED" ]; then
     check "F14.4: the updater install.sh writes refuses an unverified download" \
-        "KNOWN-OPEN F14.4: the updater embedded in install.sh has no checksum either (and differs from update.sh)" \
+        "" \
         updater_refuses "$EMBEDDED" badsum
 else
     ok "F14.4: the updater install.sh writes refuses an unverified download # SKIP install.sh no longer embeds an updater"
 fi
 
 check "F14.4: install.sh verifies the AppImage SHA-256 before installing it" \
-    "KNOWN-OPEN F14.4: install.sh downloads and installs the AppImage with no checksum" \
+    "" \
     grep -q 'sha256sum' install.sh
 
 check "F14.4: every download fails on HTTP errors (curl -f) and refuses non-https redirects" \
-    "KNOWN-OPEN F14.4: curl -s / curl -L with no -f and no --proto-redir =https" \
+    "" \
     bash -c '! grep -nE "^[^#]*\bcurl\b" install.sh update.sh | grep -v "localhost:8086" | grep -v "^[^:]*:[0-9]*:[[:space:]]*echo" | grep -vE -- "-f|CURL_OPTS"'
 
-# --- Known-open: privilege and sandbox (F12.15 parts 1, 3, 4; F14.9) --------------
+# --- F12.15: privilege and sandbox ---------------------------------------------------
 
 check "F12.15: the updater run by root is not writable by the service user" \
-    "KNOWN-OPEN F12.15: install.sh chowns /opt/junctionrelay-xsd/update.sh to the service user, and the XSD runs it via sudo" \
+    "" \
     bash -c '! grep -Eq "chown .*update\.sh|chown -R .*INSTALL_DIR" install.sh'
 
 check "F12.15 / F14.9: the AppImage is not started with the Chromium sandbox off" \
-    "KNOWN-OPEN F12.15: install.sh and start-with-browser.sh start the AppImage with --no-sandbox" \
+    "" \
     bash -c '! grep -n -- "--no-sandbox" install.sh start-with-browser.sh'
 
-check "F12.15: the documented install command is pinned to a release, not a branch" \
-    "KNOWN-OPEN F12.15: README pipes install.sh from the main branch into sudo bash" \
-    bash -c '! grep -Eq "raw\.githubusercontent\.com/[^ ]*/main/install\.sh" README.md'
+check "F12.15: the documented install command is pinned to a tagged release, not a branch" \
+    "" \
+    bash -c '! grep -Eq "raw\.githubusercontent\.com/[^ ]*/main/install\.sh" README.md && grep -qE "/v[0-9]" README.md'
+
+# --- F12.15: unsigned releases refused (signature verification) ----------------------
+
+check "F12.15: update.sh refuses a release with no signature" \
+    "" \
+    updater_refuses update.sh nosig
+
+check "F12.15: update.sh refuses a signature made by a different key" \
+    "" \
+    updater_refuses update.sh badsig
+
+check "F12.15: install.sh refuses a release with no signature" \
+    "" \
+    installer_refuses_unsigned
+
+# The scripts must ship the real release public key; an empty key makes every correctly
+# signed release refuse to install (the harness above substitutes its own key, so this
+# reads the committed files as shipped).
+embedded_release_key_is_valid() {
+    local f key
+    for f in install.sh update.sh "$EMBEDDED"; do
+        key=$(grep -E '^RELEASE_PUBLIC_KEY_B64=' "$f" | sed -E 's/^RELEASE_PUBLIC_KEY_B64="([^"]*)".*/\1/')
+        [ -n "$key" ] || return 1
+        printf '%s' "$key" | base64 -d 2>/dev/null \
+            | openssl pkey -pubin -inform DER -noout -text 2>/dev/null \
+            | grep -q 'prime256v1\|P-256' || return 1
+    done
+}
+
+check "F12.15: install.sh, update.sh and the embedded updater embed a valid P-256 release public key" \
+    "" \
+    embedded_release_key_is_valid
+
+# --- F14.4: one updater, identical copies -------------------------------------------
+
+check "F14.4: the updater embedded in install.sh is byte-identical to update.sh" \
+    "" \
+    bash -c '[ -s "$1" ] && cmp -s "$1" update.sh' _ "$EMBEDDED"
+
+check "F14.4: the startup script embedded in install.sh is byte-identical to start-with-browser.sh" \
+    "" \
+    bash -c 'f="$(mktemp)"; awk "/<<'\''EOFSTARTUP'\''/{f=1; next} /^EOFSTARTUP\$/{f=0} f" install.sh > "$f" && cmp -s "$f" start-with-browser.sh'
+
+# --- F14.14: root-owned scripts, home via the system user database --------------------
+
+check "F14.14: the service user home is looked up via the system user database, not eval" \
+    "" \
+    bash -c '! grep -n "eval" install.sh update.sh && grep -q "getent passwd" install.sh'
+
+check "F14.14: the installer makes update.sh, start-with-browser.sh and the AppImage root-owned with no user write bit" \
+    "" \
+    installer_makes_root_owned
+
+# --- F14.4: the updater replaces itself ----------------------------------------------
+
+check "F14.4: the updater replaces itself (verified) before anything else" \
+    "" \
+    updater_replaces_itself
 
 echo "1..$n"
 [ "$failed" -eq 0 ]

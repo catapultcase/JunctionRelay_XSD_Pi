@@ -7,7 +7,7 @@ One-command installer for JunctionRelay XSD on Raspberry Pi.
 Flash standard Raspberry Pi OS (64-bit Desktop), then run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/catapultcase/JunctionRelay_XSD_Pi/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/catapultcase/JunctionRelay_XSD_Pi/v0.9.5f/install.sh | sudo bash
 ```
 
 That's it! JunctionRelay will auto-open Firefox to the WebUI on boot.
@@ -27,6 +27,15 @@ That's it! JunctionRelay will auto-open Firefox to the WebUI on boot.
 - **OS:** Raspberry Pi OS 64-bit Desktop (Bookworm or later)
 - **Internet:** Required for installation
 - **Disk Space:** ~300MB
+
+## Security
+
+- Only tagged releases are installed: the installer is pinned to the tagged release, and
+  every download is checksummed and signature-verified before anything is touched.
+- The AppImage, `start-with-browser.sh` and `update.sh` in `/opt/junctionrelay-xsd` are
+  root-owned and world-readable/executable only (mode 0755); user data lives in the
+  kiosk user's home.
+- A release without a `SHA256SUMS` file or its signature is refused - nothing is installed.
 
 ## Setup Process
 

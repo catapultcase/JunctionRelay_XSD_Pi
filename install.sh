@@ -6,8 +6,15 @@ set -e
 
 REPO="catapultcase/JunctionRelay_XSD_Pi"
 INSTALL_DIR="/opt/junctionrelay-xsd"
+SYSTEMD_UNIT_DIR="/etc/systemd/system"
 SERVICE_NAME="junctionrelay"
 APPIMAGE_NAME="junctionrelay.AppImage"
+# Public key embedded so an unsigned or tampered release is refused before anything is
+# installed. The private key stays on the release machine; until it is embedded here this
+# build of the installer refuses every release.
+RELEASE_PUBLIC_KEY_B64=""
+# HTTPS only, including redirects (GitHub release assets redirect to a CDN)
+CURL_OPTS=(-fsSL --proto '=https' --proto-redir '=https' --tlsv1.2)
 
 echo "============================================================================"
 echo "  JunctionRelay XSD Installer"
@@ -21,22 +28,35 @@ fi
 
 if [ -n "$SUDO_USER" ]; then
     ACTUAL_USER="$SUDO_USER"
-    ACTUAL_HOME=$(eval echo ~$SUDO_USER)
 else
     ACTUAL_USER=$(awk -F: '$3 >= 1000 && $3 < 65534 {print $1; exit}' /etc/passwd)
-    ACTUAL_HOME=$(eval echo ~$ACTUAL_USER)
+fi
+ACTUAL_HOME=$(getent passwd "$ACTUAL_USER" | cut -d: -f6)
+if [ -z "$ACTUAL_HOME" ]; then
+    echo "ERROR: Could not look up home directory for user: $ACTUAL_USER"
+    exit 1
 fi
 
 # Get user's UID for XDG_RUNTIME_DIR
 ACTUAL_UID=$(id -u "$ACTUAL_USER")
 
-echo "[1/6] Detected user: $ACTUAL_USER (UID: $ACTUAL_UID)"
+echo "[1/6] Detected user: $ACTUAL_USER (UID: $ACTUAL_UID, Home: $ACTUAL_HOME)"
 echo ""
 
 echo "[2/6] Downloading latest release..."
-LATEST_RELEASE=$(curl -s https://api.github.com/repos/$REPO/releases/latest)
+LATEST_RELEASE=$(curl "${CURL_OPTS[@]}" "https://api.github.com/repos/$REPO/releases/latest") || {
+    echo "  ERROR: Failed to query GitHub for the latest release"
+    exit 1
+}
 VERSION=$(echo "$LATEST_RELEASE" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '.AppImage"' | sed -E 's/.*"([^"]+)".*/\1/')
+DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '.AppImage"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+SUMS_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+SIG_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS\.sig"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+
+if [ -z "$VERSION" ]; then
+    echo "  ERROR: The latest release has no tag; refusing to install an untagged release"
+    exit 1
+fi
 
 if [ -z "$DOWNLOAD_URL" ]; then
     echo "  ERROR: Failed to get download URL from GitHub"
@@ -44,13 +64,55 @@ if [ -z "$DOWNLOAD_URL" ]; then
     exit 1
 fi
 
+if [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ]; then
+    echo "  ERROR: Release $VERSION is missing its SHA256SUMS or signature"
+    echo "  Refusing to install a download that cannot be verified"
+    exit 1
+fi
+
 echo "  Version: $VERSION"
 echo "  Downloading from: $DOWNLOAD_URL"
 
 TEMP_DIR=$(mktemp -d)
-cd "$TEMP_DIR"
-curl -L -o "$APPIMAGE_NAME" "$DOWNLOAD_URL"
-echo "  ✓ Download complete ($(du -h "$APPIMAGE_NAME" | cut -f1))"
+trap 'rm -rf "$TEMP_DIR"' EXIT
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/$APPIMAGE_NAME" "$DOWNLOAD_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS" "$SUMS_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS.sig" "$SIG_URL"
+echo "  ✓ Download complete ($(du -h "$TEMP_DIR/$APPIMAGE_NAME" | cut -f1))"
+
+# Verify the signature of SHA256SUMS with the public key embedded in this script, and
+# the AppImage's hash against that file, before stopping the service or touching the install folder
+if [ -z "$RELEASE_PUBLIC_KEY_B64" ]; then
+    echo "  ERROR: no release public key is embedded in this script"
+    echo "  Refusing to install a download that cannot be verified"
+    exit 1
+fi
+printf '%s' "$RELEASE_PUBLIC_KEY_B64" | base64 -d > "$TEMP_DIR/release-pub.der"
+openssl pkey -pubin -inform DER -in "$TEMP_DIR/release-pub.der" -out "$TEMP_DIR/release-pub.pem"
+base64 -d "$TEMP_DIR/SHA256SUMS.sig" > "$TEMP_DIR/sig.der"
+openssl dgst -sha256 -verify "$TEMP_DIR/release-pub.pem" -signature "$TEMP_DIR/sig.der" "$TEMP_DIR/SHA256SUMS" >/dev/null || {
+    echo "  ERROR: SHA256SUMS signature does not verify against the embedded release public key"
+    echo "  Aborting - nothing was installed"
+    exit 1
+}
+echo "  ✓ SHA256SUMS signature verified"
+
+ASSET_NAME="${DOWNLOAD_URL##*/}"
+EXPECTED_SHA256=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")
+if ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  ERROR: No SHA-256 checksum for $ASSET_NAME in the release SHA256SUMS"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+ACTUAL_SHA256=$(sha256sum "$TEMP_DIR/$APPIMAGE_NAME" | cut -d' ' -f1)
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "  ERROR: SHA-256 mismatch for $ASSET_NAME"
+    echo "    expected: $EXPECTED_SHA256"
+    echo "    actual:   $ACTUAL_SHA256"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+echo "  ✓ SHA-256 verified ($ACTUAL_SHA256)"
 echo ""
 
 echo "[3/6] Installing..."
@@ -69,11 +131,9 @@ if [ -d "$INSTALL_DIR" ]; then
     echo "  Backup saved to: $BACKUP_DIR"
 fi
 
-# Create install directory and copy AppImage
+# Create install directory and copy AppImage (root-owned, mode 0755)
 mkdir -p "$INSTALL_DIR"
-cp "$APPIMAGE_NAME" "$INSTALL_DIR/"
-chmod +x "$INSTALL_DIR/$APPIMAGE_NAME"
-chown -R ${ACTUAL_USER}:${ACTUAL_USER} "$INSTALL_DIR"
+install -m 0755 "$TEMP_DIR/$APPIMAGE_NAME" "$INSTALL_DIR/$APPIMAGE_NAME"
 echo "  ✓ AppImage installed to $INSTALL_DIR"
 echo ""
 
@@ -81,6 +141,7 @@ echo "[4/6] Creating startup script..."
 cat > "$INSTALL_DIR/start-with-browser.sh" <<'EOFSTARTUP'
 #!/bin/bash
 # JunctionRelay XSD - Start with Firefox Browser
+# This script starts the AppImage backend and opens Firefox to the WebUI
 
 INSTALL_DIR="/opt/junctionrelay-xsd"
 WEBUI_URL="http://localhost:8086/"
@@ -97,7 +158,7 @@ trap cleanup EXIT SIGTERM SIGINT
 
 # Start AppImage backend
 cd "$INSTALL_DIR"
-"./$APPIMAGE_NAME" --no-sandbox &
+"./$APPIMAGE_NAME" &
 APPIMAGE_PID=$!
 
 # Wait for backend to be ready (max 30 seconds)
@@ -120,14 +181,12 @@ fi
 wait $APPIMAGE_PID
 exit $?
 EOFSTARTUP
-
-chmod +x "$INSTALL_DIR/start-with-browser.sh"
-chown ${ACTUAL_USER}:${ACTUAL_USER} "$INSTALL_DIR/start-with-browser.sh"
+chmod 0755 "$INSTALL_DIR/start-with-browser.sh"
 echo "  ✓ Startup script created"
 echo ""
 
 echo "[5/6] Setting up systemd service..."
-cat > /etc/systemd/system/${SERVICE_NAME}.service <<EOFSERVICE
+cat > "$SYSTEMD_UNIT_DIR/${SERVICE_NAME}.service" <<EOFSERVICE
 [Unit]
 Description=JunctionRelay XSD
 After=network-online.target graphical.target
@@ -137,7 +196,7 @@ Wants=network-online.target
 Type=simple
 User=${ACTUAL_USER}
 Environment=DISPLAY=:0
-Environment=XAUTHORITY=/home/${ACTUAL_USER}/.Xauthority
+Environment=XAUTHORITY=${ACTUAL_HOME}/.Xauthority
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/${ACTUAL_UID}
 Environment=MOZ_ENABLE_WAYLAND=1
@@ -165,6 +224,7 @@ echo "[6/6] Creating update script..."
 cat > "$INSTALL_DIR/update.sh" <<'EOFUPDATE'
 #!/bin/bash
 # JunctionRelay XSD - Update Script
+# Electron AppImage - everything bundled!
 
 set -e
 
@@ -172,54 +232,161 @@ REPO="catapultcase/JunctionRelay_XSD_Pi"
 INSTALL_DIR="/opt/junctionrelay-xsd"
 SERVICE_NAME="junctionrelay"
 APPIMAGE_NAME="junctionrelay.AppImage"
+# Public key embedded so an unsigned or tampered release is refused before anything is
+# installed. The private key stays on the release machine; until it is embedded here this
+# build of the updater refuses every release.
+RELEASE_PUBLIC_KEY_B64=""
+# HTTPS only, including redirects (GitHub release assets redirect to a CDN)
+CURL_OPTS=(-fsSL --proto '=https' --proto-redir '=https' --tlsv1.2)
+
+echo "============================================================================"
+echo "  JunctionRelay XSD Updater"
+echo "============================================================================"
+echo ""
 
 if [ "$(id -u)" != "0" ]; then
     echo "ERROR: This script must be run as root (use sudo)"
     exit 1
 fi
 
-echo "Checking for updates..."
-
-LATEST_RELEASE=$(curl -s https://api.github.com/repos/$REPO/releases/latest)
-VERSION=$(echo "$LATEST_RELEASE" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '.AppImage"' | sed -E 's/.*"([^"]+)".*/\1/')
-
-if [ -z "$DOWNLOAD_URL" ]; then
-    echo "ERROR: Failed to get download URL"
+if [ ! -d "$INSTALL_DIR" ]; then
+    echo "ERROR: JunctionRelay is not installed at $INSTALL_DIR"
+    echo "Please run the installer first:"
+    echo "  curl -fsSL https://raw.githubusercontent.com/catapultcase/JunctionRelay_XSD_Pi/v0.9.5f/install.sh | sudo bash"
     exit 1
 fi
 
-echo "Latest version: $VERSION"
-echo "Downloading..."
+echo "[1/4] Checking for updates..."
+LATEST_RELEASE=$(curl "${CURL_OPTS[@]}" "https://api.github.com/repos/$REPO/releases/latest") || {
+    echo "  ERROR: Failed to query GitHub for the latest release"
+    exit 1
+}
+LATEST_VERSION=$(echo "$LATEST_RELEASE" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '.AppImage"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+SUMS_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+SIG_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS\.sig"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+UPDATE_SH_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/update\.sh"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
 
+if [ -z "$LATEST_VERSION" ]; then
+    echo "  ERROR: the latest release has no tag; refusing to update an untagged release"
+    exit 1
+fi
+
+if [ -z "$DOWNLOAD_URL" ]; then
+    echo "  ERROR: Failed to get download URL from GitHub"
+    echo "  Make sure a release exists with an AppImage asset"
+    exit 1
+fi
+
+if [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ] || [ -z "$UPDATE_SH_URL" ]; then
+    echo "  ERROR: Release $LATEST_VERSION is missing its SHA256SUMS, signature or update.sh assets"
+    echo "  Refusing to update a release that cannot be verified"
+    exit 1
+fi
+
+echo "  Latest version: $LATEST_VERSION"
+echo ""
+
+echo "[2/4] Downloading and verifying..."
 TEMP_DIR=$(mktemp -d)
-curl -L -o "$TEMP_DIR/$APPIMAGE_NAME" "$DOWNLOAD_URL"
+trap 'rm -rf "$TEMP_DIR"' EXIT
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/$APPIMAGE_NAME" "$DOWNLOAD_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS" "$SUMS_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS.sig" "$SIG_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/update.sh" "$UPDATE_SH_URL"
 
-echo "Stopping service..."
+# Verify SHA256SUMS signature with the public key embedded in this script, before
+# stopping the service or touching the install folder
+if [ -z "$RELEASE_PUBLIC_KEY_B64" ]; then
+    echo "  ERROR: no release public key is embedded in this script"
+    echo "  Refusing to install a download that cannot be verified"
+    exit 1
+fi
+printf '%s' "$RELEASE_PUBLIC_KEY_B64" | base64 -d > "$TEMP_DIR/release-pub.der"
+openssl pkey -pubin -inform DER -in "$TEMP_DIR/release-pub.der" -out "$TEMP_DIR/release-pub.pem"
+base64 -d "$TEMP_DIR/SHA256SUMS.sig" > "$TEMP_DIR/sig.der"
+openssl dgst -sha256 -verify "$TEMP_DIR/release-pub.pem" -signature "$TEMP_DIR/sig.der" "$TEMP_DIR/SHA256SUMS" >/dev/null || {
+    echo "  ERROR: SHA256SUMS signature does not verify against the embedded release public key"
+    echo "  Aborting - nothing was installed"
+    exit 1
+}
+echo "  ✓ SHA256SUMS signature verified"
+
+# Verify the AppImage against the signed SHA256SUMS before touching the install folder
+ASSET_NAME="${DOWNLOAD_URL##*/}"
+EXPECTED_SHA256=$(awk -v f="$ASSET_NAME" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")
+if ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  ERROR: No SHA-256 checksum for $ASSET_NAME in the release SHA256SUMS"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+ACTUAL_SHA256=$(sha256sum "$TEMP_DIR/$APPIMAGE_NAME" | cut -d' ' -f1)
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "  ERROR: SHA-256 mismatch for $ASSET_NAME"
+    echo "    expected: $EXPECTED_SHA256"
+    echo "    actual:   $ACTUAL_SHA256"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+echo "  ✓ SHA-256 verified ($ACTUAL_SHA256)"
+
+# Verify the new update.sh (the copy that replaces this one) against the same signed sums
+UPDATE_EXPECTED=$(awk -v f="update.sh" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")
+if ! [[ "$UPDATE_EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  ERROR: No SHA-256 checksum for update.sh in the release SHA256SUMS"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+UPDATE_ACTUAL=$(sha256sum "$TEMP_DIR/update.sh" | cut -d' ' -f1)
+if [ "$UPDATE_ACTUAL" != "$UPDATE_EXPECTED" ]; then
+    echo "  ERROR: SHA-256 mismatch for update.sh"
+    echo "    expected: $UPDATE_EXPECTED"
+    echo "    actual:   $UPDATE_ACTUAL"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+
+# Replace this updater (verified) before anything else is touched
+cp "$TEMP_DIR/update.sh" "$INSTALL_DIR/update.sh"
+chmod 0755 "$INSTALL_DIR/update.sh"
+echo "  ✓ Update script replaced (verified)"
+
+echo "[3/4] Stopping service..."
 systemctl stop ${SERVICE_NAME}.service
+echo "  ✓ Service stopped"
+echo ""
 
-echo "Installing update..."
+echo "[4/4] Installing update..."
+
+# Backup current AppImage
+if [ -f "$INSTALL_DIR/$APPIMAGE_NAME" ]; then
+    BACKUP_NAME="${APPIMAGE_NAME}.backup.$(date +%Y%m%d_%H%M%S)"
+    cp "$INSTALL_DIR/$APPIMAGE_NAME" "$INSTALL_DIR/$BACKUP_NAME"
+    echo "  Backup saved to: $INSTALL_DIR/$BACKUP_NAME"
+fi
+
+# Install new AppImage
 cp "$TEMP_DIR/$APPIMAGE_NAME" "$INSTALL_DIR/"
-chmod +x "$INSTALL_DIR/$APPIMAGE_NAME"
+chmod 0755 "$INSTALL_DIR/$APPIMAGE_NAME"
 
-echo "Starting service..."
+# Start service
 systemctl start ${SERVICE_NAME}.service
-
-rm -rf "$TEMP_DIR"
+echo "  ✓ Service started"
 
 echo ""
-echo "Update complete! Version: $VERSION"
-systemctl status ${SERVICE_NAME}.service --no-pager | head -n 5
+echo "============================================================================"
+echo "  Update Complete!"
+echo "============================================================================"
+echo ""
+echo "Version: $LATEST_VERSION"
+echo ""
+echo "Service status:"
+systemctl status ${SERVICE_NAME}.service --no-pager | head -n 10
+echo ""
 EOFUPDATE
-
-chmod +x "$INSTALL_DIR/update.sh"
-chown ${ACTUAL_USER}:${ACTUAL_USER} "$INSTALL_DIR/update.sh"
+chmod 0755 "$INSTALL_DIR/update.sh"
 echo "  ✓ Update script created"
 echo ""
-
-# Cleanup
-cd /
-rm -rf "$TEMP_DIR"
 
 # Start service
 echo "Starting service..."

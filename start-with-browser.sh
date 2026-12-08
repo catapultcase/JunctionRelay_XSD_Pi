@@ -17,7 +17,7 @@ trap cleanup EXIT SIGTERM SIGINT
 
 # Start AppImage backend
 cd "$INSTALL_DIR"
-"./$APPIMAGE_NAME" --no-sandbox &
+"./$APPIMAGE_NAME" &
 APPIMAGE_PID=$!
 
 # Wait for backend to be ready (max 30 seconds)

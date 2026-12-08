@@ -8,10 +8,9 @@ REPO="catapultcase/JunctionRelay_XSD_Pi"
 INSTALL_DIR="/opt/junctionrelay-xsd"
 SERVICE_NAME="junctionrelay"
 APPIMAGE_NAME="junctionrelay.AppImage"
-# Public key embedded so an unsigned or tampered release is refused before anything is
-# installed. The private key stays on the release machine; until it is embedded here this
-# build of the updater refuses every release.
-RELEASE_PUBLIC_KEY_B64=""
+# Release public key (P-256, SPKI DER, base64) so an unsigned or tampered release is
+# refused before anything is installed. The private key stays on the release machine.
+RELEASE_PUBLIC_KEY_B64="MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENslV/+t9AfHCph8wmCToaVvfdIkSYUdI2L0s8FKoSjL11kQ0yV4s7fLUsEqnh6scjaLhKsxV5KgId83FeP3RQw=="
 # HTTPS only, including redirects (GitHub release assets redirect to a CDN)
 CURL_OPTS=(-fsSL --proto '=https' --proto-redir '=https' --tlsv1.2)
 
@@ -122,9 +121,11 @@ if [ "$UPDATE_ACTUAL" != "$UPDATE_EXPECTED" ]; then
     exit 1
 fi
 
-# Replace this updater (verified) before anything else is touched
-cp "$TEMP_DIR/update.sh" "$INSTALL_DIR/update.sh"
-chmod 0755 "$INSTALL_DIR/update.sh"
+# Replace this updater (verified) before anything else is touched. Write a temp file and
+# rename it over the target: a copy onto the running script would truncate the same inode
+# and bash would read the new file from its old offset.
+install -m 0755 "$TEMP_DIR/update.sh" "$INSTALL_DIR/.update.sh.new"
+mv -f "$INSTALL_DIR/.update.sh.new" "$INSTALL_DIR/update.sh"
 echo "  ✓ Update script replaced (verified)"
 
 echo "[3/4] Stopping service..."

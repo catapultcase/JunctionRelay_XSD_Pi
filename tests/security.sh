@@ -36,7 +36,17 @@ TEST_PUB_B64=$(openssl pkey -in "$WORK/test-key.pem" -pubout -outform DER 2>/dev
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/other-key.pem" 2>/dev/null
 
 printf 'TAMPERED\n' > "$WORK/served-appimage"
-printf '#!/bin/bash\n# released update.sh from the release\n' > "$WORK/served-update.sh"
+# A realistic released updater: large enough that a truncating self-copy (writing onto the
+# running file) leaves the still-running bash reading past the new end and corrupting it.
+{
+    printf '#!/bin/bash\n# released update.sh from the release\n'
+    i=0
+    while [ "$i" -lt 200 ]; do
+        printf '# padding line %03d so the running updater is not shorter than its read offset\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'echo "released updater reached the end"\n'
+} > "$WORK/served-update.sh"
 APPIMAGE_HASH=$(sha256sum "$WORK/served-appimage" | cut -d' ' -f1)
 UPDATE_HASH=$(sha256sum "$WORK/served-update.sh" | cut -d' ' -f1)
 
@@ -149,7 +159,9 @@ sed_script() {
 
 # --- updater harness -----------------------------------------------------------------
 # run_updater <script file> <scenario> <uid>
-# Leaves $T/systemctl.log, $T/chown.log, $T/opt/junctionrelay.AppImage and $T/rc.
+# The script runs from $INSTALL_DIR/update.sh (its real location), so a self-replace that
+# writes onto the running file is exercised for real. Leaves $T/systemctl.log,
+# $T/chown.log, $T/opt/junctionrelay.AppImage and $T/rc.
 run_updater() {
     local script="$1" scenario="$2" uid="$3"
     T="$WORK/run-$RANDOM$RANDOM"
@@ -158,8 +170,9 @@ run_updater() {
 
     write_stubs "$T" "$scenario" "$uid"
 
-    sed_script "$script" "$T" > "$T/update.sh"
-    ( cd "$T" && PATH="$T/bin:$PATH" SUDO_USER=root bash "$T/update.sh" > "$T/out" 2>&1 )
+    sed_script "$script" "$T" > "$T/opt/update.sh"
+    chmod 0755 "$T/opt/update.sh"
+    ( cd "$T" && PATH="$T/bin:$PATH" SUDO_USER=root bash "$T/opt/update.sh" > "$T/out" 2>&1 )
     echo $? > "$T/rc"
 }
 
@@ -296,6 +309,24 @@ check "F12.15: update.sh refuses a signature made by a different key" \
 check "F12.15: install.sh refuses a release with no signature" \
     "" \
     installer_refuses_unsigned
+
+# The scripts must ship the real release public key; an empty key makes every correctly
+# signed release refuse to install (the harness above substitutes its own key, so this
+# reads the committed files as shipped).
+embedded_release_key_is_valid() {
+    local f key
+    for f in install.sh update.sh "$EMBEDDED"; do
+        key=$(grep -E '^RELEASE_PUBLIC_KEY_B64=' "$f" | sed -E 's/^RELEASE_PUBLIC_KEY_B64="([^"]*)".*/\1/')
+        [ -n "$key" ] || return 1
+        printf '%s' "$key" | base64 -d 2>/dev/null \
+            | openssl pkey -pubin -inform DER -noout -text 2>/dev/null \
+            | grep -q 'prime256v1\|P-256' || return 1
+    done
+}
+
+check "F12.15: install.sh, update.sh and the embedded updater embed a valid P-256 release public key" \
+    "" \
+    embedded_release_key_is_valid
 
 # --- F14.4: one updater, identical copies -------------------------------------------
 

@@ -41,6 +41,7 @@ DOWNLOAD_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '.
 SUMS_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
 SIG_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/SHA256SUMS\.sig"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
 UPDATE_SH_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/update\.sh"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+START_SH_URL=$(echo "$LATEST_RELEASE" | grep '"browser_download_url":' | grep '/start-with-browser\.sh"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
 
 if [ -z "$LATEST_VERSION" ]; then
     echo "  ERROR: the latest release has no tag; refusing to update an untagged release"
@@ -53,8 +54,8 @@ if [ -z "$DOWNLOAD_URL" ]; then
     exit 1
 fi
 
-if [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ] || [ -z "$UPDATE_SH_URL" ]; then
-    echo "  ERROR: Release $LATEST_VERSION is missing its SHA256SUMS, signature or update.sh assets"
+if [ -z "$SUMS_URL" ] || [ -z "$SIG_URL" ] || [ -z "$UPDATE_SH_URL" ] || [ -z "$START_SH_URL" ]; then
+    echo "  ERROR: Release $LATEST_VERSION is missing its SHA256SUMS, signature, update.sh or start-with-browser.sh assets"
     echo "  Refusing to update a release that cannot be verified"
     exit 1
 fi
@@ -69,6 +70,7 @@ curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/$APPIMAGE_NAME" "$DOWNLOAD_URL"
 curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS" "$SUMS_URL"
 curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/SHA256SUMS.sig" "$SIG_URL"
 curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/update.sh" "$UPDATE_SH_URL"
+curl "${CURL_OPTS[@]}" -o "$TEMP_DIR/start-with-browser.sh" "$START_SH_URL"
 
 # Verify SHA256SUMS signature with the public key embedded in this script, before
 # stopping the service or touching the install folder
@@ -121,6 +123,23 @@ if [ "$UPDATE_ACTUAL" != "$UPDATE_EXPECTED" ]; then
     exit 1
 fi
 
+# Verify the new start-with-browser.sh (the copy that replaces the installed one) against
+# the same signed sums
+START_EXPECTED=$(awk -v f="start-with-browser.sh" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")
+if ! [[ "$START_EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "  ERROR: No SHA-256 checksum for start-with-browser.sh in the release SHA256SUMS"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+START_ACTUAL=$(sha256sum "$TEMP_DIR/start-with-browser.sh" | cut -d' ' -f1)
+if [ "$START_ACTUAL" != "$START_EXPECTED" ]; then
+    echo "  ERROR: SHA-256 mismatch for start-with-browser.sh"
+    echo "    expected: $START_EXPECTED"
+    echo "    actual:   $START_ACTUAL"
+    echo "  Aborting - nothing was installed"
+    exit 1
+fi
+
 # Replace this updater (verified) before anything else is touched. Write a temp file and
 # rename it over the target: a copy onto the running script would truncate the same inode
 # and bash would read the new file from its old offset.
@@ -145,6 +164,15 @@ fi
 # Install new AppImage
 cp "$TEMP_DIR/$APPIMAGE_NAME" "$INSTALL_DIR/"
 chmod 0755 "$INSTALL_DIR/$APPIMAGE_NAME"
+
+# Install the verified start script with a temp file and rename, so a copy onto the
+# running script cannot truncate it.
+install -m 0755 "$TEMP_DIR/start-with-browser.sh" "$INSTALL_DIR/.start-with-browser.sh.new"
+mv -f "$INSTALL_DIR/.start-with-browser.sh.new" "$INSTALL_DIR/start-with-browser.sh"
+echo "  ✓ Start script replaced (verified)"
+
+# Root-owned scripts and AppImage: only root may rewrite what runs as root next
+chown root:root "$INSTALL_DIR/start-with-browser.sh" "$INSTALL_DIR/update.sh" "$INSTALL_DIR/$APPIMAGE_NAME"
 
 # Start service
 systemctl start ${SERVICE_NAME}.service

@@ -47,8 +47,13 @@ printf 'TAMPERED\n' > "$WORK/served-appimage"
     done
     printf 'echo "released updater reached the end"\n'
 } > "$WORK/served-update.sh"
+{
+    printf '#!/bin/bash\n# released start-with-browser.sh from the release\n'
+    printf 'echo "released start script reached the end"\n'
+} > "$WORK/served-start.sh"
 APPIMAGE_HASH=$(sha256sum "$WORK/served-appimage" | cut -d' ' -f1)
 UPDATE_HASH=$(sha256sum "$WORK/served-update.sh" | cut -d' ' -f1)
+START_HASH=$(sha256sum "$WORK/served-start.sh" | cut -d' ' -f1)
 
 release_json() {
     local scenario="$1"
@@ -62,10 +67,16 @@ release_json() {
             assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS\" }")
             assets+=("{ \"browser_download_url\": \"$base/update.sh\" }")
             ;;
-        badsum|badsig|good)
+        nostart)
             assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS\" }")
             assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS.sig\" }")
             assets+=("{ \"browser_download_url\": \"$base/update.sh\" }")
+            ;;
+        badsum|badsig|good|badstart)
+            assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS\" }")
+            assets+=("{ \"browser_download_url\": \"$base/SHA256SUMS.sig\" }")
+            assets+=("{ \"browser_download_url\": \"$base/update.sh\" }")
+            assets+=("{ \"browser_download_url\": \"$base/start-with-browser.sh\" }")
             ;;
     esac
     local joined="" a
@@ -82,10 +93,17 @@ write_served_sums() {
         badsum)
             printf '%064d  %s\n' 0 "junctionrelay-arm64.AppImage"
             printf '%s  %s\n' "$UPDATE_HASH" "update.sh"
+            printf '%s  %s\n' "$START_HASH" "start-with-browser.sh"
+            ;;
+        badstart)
+            printf '%s  %s\n' "$APPIMAGE_HASH" "junctionrelay-arm64.AppImage"
+            printf '%s  %s\n' "$UPDATE_HASH" "update.sh"
+            printf '%064d  %s\n' 0 "start-with-browser.sh"
             ;;
         *)
             printf '%s  %s\n' "$APPIMAGE_HASH" "junctionrelay-arm64.AppImage"
             printf '%s  %s\n' "$UPDATE_HASH" "update.sh"
+            printf '%s  %s\n' "$START_HASH" "start-with-browser.sh"
             ;;
     esac
 }
@@ -127,6 +145,7 @@ case "\$url" in
     *SHA256SUMS.sig*) cat "$T/served-sig" > "\$out" ;;
     *SHA256SUMS*) cat "$T/served-sums" > "\$out" ;;
     *update.sh*) cat "$WORK/served-update.sh" > "\$out" ;;
+    *start-with-browser.sh*) cat "$WORK/served-start.sh" > "\$out" ;;
     *.AppImage) cat "$WORK/served-appimage" > "\$out" ;;
     *) exit 22 ;;
 esac
@@ -138,7 +157,7 @@ EOF
         write_served_sums "$scenario" > "$T/served-sums"
     fi
     case "$scenario" in
-        badsum|badsig|good)
+        badsum|badsig|good|nostart|badstart)
             if [ "$scenario" = "badsig" ]; then
                 openssl dgst -sha256 -sign "$WORK/other-key.pem" -out "$T/served-sig.der" "$T/served-sums"
             else
@@ -167,6 +186,8 @@ run_updater() {
     T="$WORK/run-$RANDOM$RANDOM"
     mkdir -p "$T/opt"
     echo "ORIGINAL" > "$T/opt/junctionrelay.AppImage"
+    printf '#!/bin/bash\n# user-installed start script\nexec ./junctionrelay.AppImage --no-sandbox\n' > "$T/opt/start-with-browser.sh"
+    chmod 0644 "$T/opt/start-with-browser.sh"
 
     write_stubs "$T" "$scenario" "$uid"
 
@@ -176,7 +197,12 @@ run_updater() {
     echo $? > "$T/rc"
 }
 
-untouched() { ! grep -q 'stop' "$T/systemctl.log" && [ "$(cat "$T/opt/junctionrelay.AppImage")" = "ORIGINAL" ]; }
+untouched() {
+    ! grep -q 'stop' "$T/systemctl.log" &&
+    [ "$(cat "$T/opt/junctionrelay.AppImage")" = "ORIGINAL" ] &&
+    grep -q -- '--no-sandbox' "$T/opt/start-with-browser.sh" &&
+    ! cmp -s "$T/opt/start-with-browser.sh" "$WORK/served-start.sh"
+}
 
 updater_refuses() {
     run_updater "$1" "$2" 0
@@ -191,7 +217,15 @@ updater_replaces_itself() {
     cmp -s "$T/opt/update.sh" "$WORK/served-update.sh" &&
     [ "$(stat -c %a "$T/opt/update.sh")" = "755" ] &&
     grep -q 'stop' "$T/systemctl.log" &&
-    [ -z "$(cat "$T/chown.log")" ]
+    grep -q "chown root:root .*update.sh" "$T/chown.log"
+}
+
+updater_replaces_start_script() {
+    run_updater update.sh good 0
+    [ "$(cat "$T/rc")" = "0" ] &&
+    cmp -s "$T/opt/start-with-browser.sh" "$WORK/served-start.sh" &&
+    [ "$(stat -c %a "$T/opt/start-with-browser.sh")" = "755" ] &&
+    grep -q "chown root:root $T/opt/start-with-browser.sh $T/opt/update.sh $T/opt/junctionrelay.AppImage" "$T/chown.log"
 }
 
 # --- installer harness ----------------------------------------------------------------
@@ -266,6 +300,14 @@ check "F14.4: update.sh installs nothing when the AppImage does not match SHA256
     "" \
     updater_refuses update.sh badsum
 
+check "F14.4: update.sh refuses a release with no start-with-browser.sh" \
+    "" \
+    updater_refuses update.sh nostart
+
+check "F14.4: update.sh refuses a start-with-browser.sh that does not match SHA256SUMS" \
+    "" \
+    updater_refuses update.sh badstart
+
 if [ -s "$EMBEDDED" ]; then
     check "F14.4: the updater install.sh writes refuses an unverified download" \
         "" \
@@ -286,7 +328,7 @@ check "F14.4: every download fails on HTTP errors (curl -f) and refuses non-http
 
 check "F12.15: the updater run by root is not writable by the service user" \
     "" \
-    bash -c '! grep -Eq "chown .*update\.sh|chown -R .*INSTALL_DIR" install.sh'
+    bash -c '! grep -Eq "chown -R .*INSTALL_DIR" install.sh && ! grep -E "chown .*update\.sh" install.sh | grep -v "chown root:root" | grep -q .'
 
 check "F12.15 / F14.9: the AppImage is not started with the Chromium sandbox off" \
     "" \
@@ -353,6 +395,10 @@ check "F14.14: the installer makes update.sh, start-with-browser.sh and the AppI
 check "F14.4: the updater replaces itself (verified) before anything else" \
     "" \
     updater_replaces_itself
+
+check "F14.14: update.sh replaces start-with-browser.sh (verified, root-owned 0755)" \
+    "" \
+    updater_replaces_start_script
 
 echo "1..$n"
 [ "$failed" -eq 0 ]

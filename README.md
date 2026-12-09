@@ -10,6 +10,8 @@ Flash standard Raspberry Pi OS (64-bit Desktop), then run:
 curl -fsSL https://raw.githubusercontent.com/catapultcase/JunctionRelay_XSD_Pi/v0.9.5f/install.sh | sudo bash
 ```
 
+The tag above is set to the current signed release by the release step; an install from a release without `SHA256SUMS.sig` is refused.
+
 That's it! JunctionRelay will auto-open Firefox to the WebUI on boot.
 
 ## What This Does
@@ -35,6 +37,8 @@ That's it! JunctionRelay will auto-open Firefox to the WebUI on boot.
 - The AppImage, `start-with-browser.sh` and `update.sh` in `/opt/junctionrelay-xsd` are
   root-owned and world-readable/executable only (mode 0755); user data lives in the
   kiosk user's home.
+- The updater replaces `start-with-browser.sh` too, after verifying it against the signed
+  `SHA256SUMS`.
 - A release without a `SHA256SUMS` file or its signature is refused - nothing is installed.
 
 ## Setup Process

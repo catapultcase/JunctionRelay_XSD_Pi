@@ -40,6 +40,7 @@ That's it! JunctionRelay will auto-open Firefox to the WebUI on boot.
 - The updater replaces `start-with-browser.sh` too, after verifying it against the signed
   `SHA256SUMS`.
 - A release without a `SHA256SUMS` file or its signature is refused - nothing is installed.
+- After a release, `bash tests/pinned_release_check.sh` confirms the pinned tag is signed.
 
 ## Setup Process
 

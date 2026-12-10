@@ -9,6 +9,8 @@
 # public key (and the new updater copies are served by the curl stub), so the
 # signature check runs for real.
 #
+# After a release, bash tests/pinned_release_check.sh confirms the pinned tag is signed.
+#
 # Run: bash tests/security.sh
 
 set -u
@@ -337,6 +339,58 @@ check "F12.15 / F14.9: the AppImage is not started with the Chromium sandbox off
 check "F12.15: the documented install command is pinned to a tagged release, not a branch" \
     "" \
     bash -c '! grep -Eq "raw\.githubusercontent\.com/[^ ]*/main/install\.sh" README.md && grep -qE "/v[0-9]" README.md'
+
+# --- F12.15: the pinned tag is a signed release (finding 376) -----------------------
+
+PINNED_README="$WORK/pinned-README.md"
+cat > "$PINNED_README" <<'EOF'
+# Pinned release fixture
+curl -fsSL https://raw.githubusercontent.com/catapultcase/JunctionRelay_XSD_Pi/v9.9.9/install.sh | sudo bash
+EOF
+
+PINNED_GOOD="$WORK/pinned-good"
+mkdir -p "$PINNED_GOOD"
+cp install.sh "$PINNED_GOOD/install.sh"
+release_json good > "$PINNED_GOOD/release.json"
+
+PINNED_LEGACY="$WORK/pinned-legacy"
+mkdir -p "$PINNED_LEGACY"
+grep -v -E 'SHA256SUMS\.sig|openssl dgst -sha256 -verify' install.sh > "$PINNED_LEGACY/install.sh"
+release_json nosums > "$PINNED_LEGACY/release.json"
+
+PINNED_MISSING_SIG="$WORK/pinned-missing-sig"
+mkdir -p "$PINNED_MISSING_SIG"
+cp install.sh "$PINNED_MISSING_SIG/install.sh"
+release_json good | grep -v 'SHA256SUMS\.sig' > "$PINNED_MISSING_SIG/release.json"
+
+PINNED_NO_TAG_README="$WORK/pinned-no-tag-README.md"
+sed 's#JunctionRelay_XSD_Pi/v9\.9\.9/install\.sh#JunctionRelay_XSD_Pi/main/install.sh#' \
+    "$PINNED_README" > "$PINNED_NO_TAG_README"
+
+pinned_release_refused() {
+    local fixture="$1" readme="$2" expected="$3" out rc
+    [ -f tests/pinned_release_check.sh ] || return 1
+    out="$WORK/pinned-release-check-$RANDOM.out"
+    bash tests/pinned_release_check.sh --fixture "$fixture" --readme "$readme" > "$out" 2>&1
+    rc=$?
+    [ "$rc" -ne 0 ] && grep -q "$expected" "$out"
+}
+
+check "finding 376: a pinned tag with a verifying installer and all five signed-release assets passes" \
+    "" \
+    bash tests/pinned_release_check.sh --fixture "$PINNED_GOOD" --readme "$PINNED_README"
+
+check "finding 376: a pinned tag whose installer does not verify SHA256SUMS.sig is refused" \
+    "" \
+    pinned_release_refused "$PINNED_LEGACY" "$PINNED_README" 'SHA256SUMS.sig'
+
+check "finding 376: a pinned release without SHA256SUMS.sig is refused" \
+    "" \
+    pinned_release_refused "$PINNED_MISSING_SIG" "$PINNED_README" 'SHA256SUMS.sig'
+
+check "finding 376: a README with no tagged install command is refused" \
+    "" \
+    pinned_release_refused "$PINNED_GOOD" "$PINNED_NO_TAG_README" "does not start with 'v'"
 
 # --- F12.15: unsigned releases refused (signature verification) ----------------------
 
